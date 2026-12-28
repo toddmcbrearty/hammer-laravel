@@ -6,8 +6,16 @@ import com.github.todd.laravelers.routesearch.service.LaravelRouteIndexService
 import com.github.todd.laravelers.routesearch.service.RouteNavigationService
 import com.github.todd.laravelers.routesearch.service.SearchScope
 import com.intellij.icons.AllIcons
+import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.actionSystem.ActionToolbar
+import com.intellij.openapi.actionSystem.ActionUpdateThread
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CustomShortcutSet
+import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.actionSystem.ToggleAction
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.ui.DocumentAdapter
@@ -21,11 +29,13 @@ import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import java.awt.BorderLayout
+import java.awt.Color
 import java.awt.FlowLayout
 import java.awt.Font
 import java.awt.datatransfer.Clipboard
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
+import java.awt.event.InputEvent
 import java.awt.event.KeyAdapter
 import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
@@ -34,6 +44,7 @@ import javax.swing.DefaultListModel
 import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JPanel
+import javax.swing.KeyStroke
 import javax.swing.ListSelectionModel
 import javax.swing.SwingUtilities
 import javax.swing.Timer
@@ -59,6 +70,8 @@ class LaravelRoutesPanel(private val project: Project) : JPanel(BorderLayout()) 
 
     private val debounceTimer: Timer
     private var currentSearchGeneration = 0
+    private var regexMode = false
+    private lateinit var regexToolbar: ActionToolbar
 
     init {
         // Setup Debounce Timer (150ms)
@@ -92,11 +105,36 @@ class LaravelRoutesPanel(private val project: Project) : JPanel(BorderLayout()) 
     }
 
     private fun createSearchToolbar(): JPanel {
-        val panel = JPanel(BorderLayout(JBUI.scale(6), 0))
+        val panel = JPanel(BorderLayout(JBUI.scale(4), 0))
         panel.border = JBUI.Borders.empty(8, 8, 4, 8)
 
-        searchField.textEditor.emptyText.text = "Search routes (e.g. admin/company/188/accounts, /go/to/{}/edit)..."
+        updateSearchPlaceholder()
         setupSearchPasteHandler(searchField.textEditor)
+
+        val regexToggleAction = object : ToggleAction(
+            "Regex",
+            "Toggle regular expression search (or prefix query with re:)",
+            AllIcons.Actions.Regex
+        ), DumbAware {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+            override fun isSelected(e: AnActionEvent): Boolean = regexMode
+
+            override fun setSelected(e: AnActionEvent, state: Boolean) {
+                setRegexMode(state)
+            }
+        }.apply {
+            registerCustomShortcutSet(
+                CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_X, InputEvent.ALT_DOWN_MASK)),
+                this@LaravelRoutesPanel
+            )
+        }
+        regexToolbar = ActionManager.getInstance()
+            .createActionToolbar("LaravelRoutesSearchToolbar", DefaultActionGroup(regexToggleAction), true)
+            .apply {
+                targetComponent = searchField
+                isReservePlaceAutoPopupIcon = false
+            }
 
         searchField.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(e: javax.swing.event.DocumentEvent) {
@@ -138,7 +176,22 @@ class LaravelRoutesPanel(private val project: Project) : JPanel(BorderLayout()) 
         })
 
         panel.add(searchField, BorderLayout.CENTER)
+        panel.add(regexToolbar.component, BorderLayout.EAST)
         return panel
+    }
+
+    private fun setRegexMode(enabled: Boolean) {
+        if (regexMode == enabled) return
+        regexMode = enabled
+        updateSearchPlaceholder()
+        if (::regexToolbar.isInitialized) {
+            regexToolbar.updateActionsAsync()
+        }
+        performSearch()
+    }
+
+    private fun updateSearchPlaceholder() {
+        searchField.textEditor.emptyText.text = if (regexMode) REGEX_PLACEHOLDER else DEFAULT_PLACEHOLDER
     }
 
     private fun createFiltersToolbar(): JPanel {
@@ -197,7 +250,7 @@ class LaravelRoutesPanel(private val project: Project) : JPanel(BorderLayout()) 
     private fun setupList() {
         routesList.cellRenderer = cellRenderer
         routesList.selectionMode = ListSelectionModel.SINGLE_SELECTION
-        routesList.emptyText.text = "No routes found matching query. Try typing /go/to/{}/edit or pasting a URL/path"
+        routesList.emptyText.text = DEFAULT_EMPTY_TEXT
 
         routesList.addMouseListener(object : MouseAdapter() {
             override fun mousePressed(e: MouseEvent) {
@@ -392,13 +445,15 @@ class LaravelRoutesPanel(private val project: Project) : JPanel(BorderLayout()) 
         val selectedMethod = methodCombo.selectedItem as? String
         val methodFilter = if (selectedMethod == "All Methods") null else selectedMethod
         val scope = getEffectiveScope()
+        val useRegex = regexMode
 
         val searchGen = ++currentSearchGeneration
 
         // Perform search in background thread to avoid freezing EDT
         ApplicationManager.getApplication().executeOnPooledThread {
+            val parsed = RoutePatternMatcher.parseQuery(query, useRegex)
             val results = try {
-                indexService.search(query, methodFilter, scope)
+                indexService.search(query, methodFilter, scope, useRegex)
             } catch (e: Exception) {
                 emptyList()
             }
@@ -414,7 +469,20 @@ class LaravelRoutesPanel(private val project: Project) : JPanel(BorderLayout()) 
                 newModel.addAll(results)
                 routesList.model = newModel
 
-                countLabel.text = "${results.size} route${if (results.size != 1) "s" else ""}"
+                val regexError = parsed.regexError
+                if (regexError != null) {
+                    searchField.textEditor.foreground = ERROR_COLOR
+                    searchField.textEditor.toolTipText = "Invalid regex: $regexError"
+                    countLabel.text = "Invalid regex"
+                    countLabel.foreground = ERROR_COLOR
+                    routesList.emptyText.text = "Invalid regular expression: $regexError"
+                } else {
+                    searchField.textEditor.foreground = UIUtil.getTextFieldForeground()
+                    searchField.textEditor.toolTipText = null
+                    countLabel.text = "${results.size} route${if (results.size != 1) "s" else ""}"
+                    countLabel.foreground = JBColor.GRAY
+                    routesList.emptyText.text = DEFAULT_EMPTY_TEXT
+                }
 
                 if (results.isNotEmpty()) {
                     routesList.selectedIndex = 0
@@ -445,6 +513,11 @@ class LaravelRoutesPanel(private val project: Project) : JPanel(BorderLayout()) 
     }
 
     companion object {
+        private const val DEFAULT_PLACEHOLDER = "Search routes (e.g. /go/to/{}/edit, admin/company/188, re:^/api)..."
+        private const val REGEX_PLACEHOLDER = "Regex search (e.g. ^/users/\\d+/(edit|show)$, \\{id\\})..."
+        private const val DEFAULT_EMPTY_TEXT = "No routes found matching query. Try typing /go/to/{}/edit, pasting a URL, or using re:"
+        private val ERROR_COLOR = JBColor(Color(198, 40, 40), Color(255, 107, 104))
+
         /**
          * Configures paste and document handling on the search field so that any domain/host
          * (e.g. 'http://localhost:8000', 'https://example.com') and query string (e.g. '?x=1')

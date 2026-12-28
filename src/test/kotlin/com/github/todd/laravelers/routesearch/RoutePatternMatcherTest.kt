@@ -165,4 +165,79 @@ class RoutePatternMatcherTest {
         val loneNumberQuery = RoutePatternMatcher.parseQuery("188")
         assertNull(RoutePatternMatcher.match(fullRoute, loneNumberQuery))
     }
+
+    @Test
+    fun `test regex mode supports quantifiers question marks alternation and anchors`() {
+        val query = RoutePatternMatcher.parseQuery("^/api/v\\d{1,2}/users?/(edit|update)$", regexMode = true)
+        assertTrue(query.isRegexMode)
+        assertNull(query.regexError)
+
+        assertNotNull(RoutePatternMatcher.match(createItem("GET", "/api/v1/user/edit"), query))
+        assertNotNull(RoutePatternMatcher.match(createItem("GET", "/api/v12/users/update"), query))
+        assertNull(RoutePatternMatcher.match(createItem("GET", "/api/v123/users/edit"), query))
+        assertNull(RoutePatternMatcher.match(createItem("GET", "/api/v1/users/delete"), query))
+        assertNull(RoutePatternMatcher.match(createItem("GET", "/prefix/api/v1/users/edit"), query))
+    }
+
+    @Test
+    fun `test regex mode does not expand empty or named braces as route variables`() {
+        // In regex mode, \{id\} matches literal {id} and {2} is a quantifier, not a parameter matcher
+        val literalBraceQuery = RoutePatternMatcher.parseQuery("""^/users/\{id\}/edit$""", regexMode = true)
+        assertNotNull(RoutePatternMatcher.match(createItem("GET", "/users/{id}/edit"), literalBraceQuery))
+        assertNull(RoutePatternMatcher.match(createItem("GET", "/users/{user}/edit"), literalBraceQuery))
+
+        val quantifierQuery = RoutePatternMatcher.parseQuery("""^/items/[a-z]{2}$""", regexMode = true)
+        assertNotNull(RoutePatternMatcher.match(createItem("GET", "/items/ab"), quantifierQuery))
+        assertNull(RoutePatternMatcher.match(createItem("GET", "/items/{ab}"), quantifierQuery))
+    }
+
+    @Test
+    fun `test regex mode matches route name and controller action`() {
+        val nameQuery = RoutePatternMatcher.parseQuery("""^admin\.(users|teams)\.(edit|update)$""", regexMode = true)
+        assertNotNull(RoutePatternMatcher.match(createItem("GET", "/x", name = "admin.users.edit"), nameQuery))
+        assertNull(RoutePatternMatcher.match(createItem("GET", "/x", name = "admin.posts.edit"), nameQuery))
+
+        val actionQuery = RoutePatternMatcher.parseQuery("""UserController@(store|update)""", regexMode = true)
+        assertNotNull(RoutePatternMatcher.match(createItem("POST", "/x", action = "App\\Http\\Controllers\\UserController@update"), actionQuery))
+        assertNull(RoutePatternMatcher.match(createItem("GET", "/x", action = "UserController@index"), actionQuery))
+    }
+
+    @Test
+    fun `test inline re prefix enables regex mode and supports method filter`() {
+        val query = RoutePatternMatcher.parseQuery("""re:^/api/v\d+/orders?/\d{3}$""")
+        assertTrue(query.isRegexMode)
+        assertNull(query.regexError)
+        assertNotNull(RoutePatternMatcher.match(createItem("GET", "/api/v2/order/123"), query))
+        assertNull(RoutePatternMatcher.match(createItem("GET", "/api/v2/order/12"), query))
+
+        val postFirstQuery = RoutePatternMatcher.parseQuery("""POST re:^/users/\d+$""")
+        assertNotNull(RoutePatternMatcher.match(createItem("POST", "/users/42"), postFirstQuery))
+        assertNull(RoutePatternMatcher.match(createItem("GET", "/users/42"), postFirstQuery))
+
+        val reFirstMethodQuery = RoutePatternMatcher.parseQuery("""RE:DELETE ^/users/\d+$""")
+        assertNotNull(RoutePatternMatcher.match(createItem("DELETE", "/users/42"), reFirstMethodQuery))
+        assertNull(RoutePatternMatcher.match(createItem("POST", "/users/42"), reFirstMethodQuery))
+    }
+
+    @Test
+    fun `test invalid regex reports error and matches nothing`() {
+        val invalid = RoutePatternMatcher.parseQuery("(unclosed", regexMode = true)
+        assertTrue(invalid.isRegexMode)
+        assertNotNull(invalid.regexError)
+        assertNull(invalid.uriRegex)
+        assertNull(RoutePatternMatcher.match(createItem("GET", "/(unclosed"), invalid))
+
+        val invalidInline = RoutePatternMatcher.parseQuery("re:[abc")
+        assertTrue(invalidInline.isRegexMode)
+        assertNotNull(invalidInline.regexError)
+        assertNull(RoutePatternMatcher.match(createItem("GET", "/abc"), invalidInline))
+    }
+
+    @Test
+    fun `test matchesUri helpers with regex mode`() {
+        assertTrue(RoutePatternMatcher.matchesUri("/api/v2/users", """/v\d+/users$""", regexMode = true))
+        assertFalse(RoutePatternMatcher.matchesUriExact("/api/v2/users", """/v\d+/users$""", regexMode = true))
+        assertTrue(RoutePatternMatcher.matchesUriExact("/api/v2/users", """^/api/v\d+/users$""", regexMode = true))
+        assertTrue(RoutePatternMatcher.matchesUri("/users/99", """re:/users/\d+"""))
+    }
 }
