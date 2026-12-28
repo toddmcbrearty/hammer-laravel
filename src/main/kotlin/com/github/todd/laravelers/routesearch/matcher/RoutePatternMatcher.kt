@@ -1,6 +1,7 @@
 package com.github.todd.laravelers.routesearch.matcher
 
 import com.github.todd.laravelers.routesearch.model.RouteItem
+import java.util.regex.PatternSyntaxException
 
 /**
  * Parses user search query and matches against route definitions.
@@ -12,6 +13,7 @@ import com.github.todd.laravelers.routesearch.model.RouteItem
  * - Method prefix: e.g. `GET /users` filters only GET routes.
  * - Name search: e.g. `users.index` matches named routes.
  * - Wildcard `*`: Matches any character sequence within or across segments.
+ * - Regex mode (`.*` toggle or `re:` prefix): Evaluates the pattern directly as a case-insensitive regular expression.
  */
 object RoutePatternMatcher {
 
@@ -21,7 +23,9 @@ object RoutePatternMatcher {
         val uriRegex: Regex?,
         val exactUriRegex: Regex?,
         val cleanedPath: String = rawPattern,
-        val pathSegments: List<String> = emptyList()
+        val pathSegments: List<String> = emptyList(),
+        val isRegexMode: Boolean = false,
+        val regexError: String? = null
     )
 
     private val HTTP_METHODS = setOf("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "ANY", "MATCH")
@@ -152,23 +156,79 @@ object RoutePatternMatcher {
 
     /**
      * Parses the raw user query string into a ParsedQuery.
+     *
+     * When [regexMode] is true or the query uses the `re:` prefix, the pattern is compiled directly
+     * as a case-insensitive regular expression without `{}` variable substitution or URL cleaning.
      */
-    fun parseQuery(query: String): ParsedQuery {
+    fun parseQuery(query: String, regexMode: Boolean = false): ParsedQuery {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) {
-            return ParsedQuery(null, "", null, null, "", emptyList())
+            return ParsedQuery(null, "", null, null, "", emptyList(), isRegexMode = regexMode)
         }
 
-        // Check for method prefix like "GET /users" or "post /go/to/{}"
-        val firstSpace = trimmed.indexOf(' ')
+        var effectiveRegex = regexMode
+        var remaining = trimmed
+
+        // Support inline `re:` prefix (e.g. `re:^/api/v\d+` or `re:POST ^/api`)
+        if (remaining.startsWith("re:", ignoreCase = true)) {
+            effectiveRegex = true
+            remaining = remaining.substring(3).trimStart()
+        }
+
+        // Check for method prefix like "GET /users", "post /go/to/{}", or "POST re:^/users/\d+"
+        val firstSpace = remaining.indexOf(' ')
         var method: String? = null
-        var pathQuery = trimmed
+        var pathQuery = remaining
 
         if (firstSpace > 0) {
-            val potentialMethod = trimmed.substring(0, firstSpace).uppercase()
+            val potentialMethod = remaining.substring(0, firstSpace).uppercase()
             if (HTTP_METHODS.contains(potentialMethod)) {
                 method = potentialMethod
-                pathQuery = trimmed.substring(firstSpace + 1).trim()
+                pathQuery = remaining.substring(firstSpace + 1).trimStart()
+            }
+        }
+
+        if (pathQuery.startsWith("re:", ignoreCase = true)) {
+            effectiveRegex = true
+            pathQuery = pathQuery.substring(3).trimStart()
+        }
+
+        if (effectiveRegex) {
+            if (pathQuery.isEmpty()) {
+                return ParsedQuery(
+                    methodFilter = method,
+                    rawPattern = "",
+                    uriRegex = null,
+                    exactUriRegex = null,
+                    cleanedPath = "",
+                    pathSegments = emptyList(),
+                    isRegexMode = true
+                )
+            }
+
+            return try {
+                val compiled = Regex(pathQuery, RegexOption.IGNORE_CASE)
+                ParsedQuery(
+                    methodFilter = method,
+                    rawPattern = pathQuery,
+                    uriRegex = compiled,
+                    exactUriRegex = null,
+                    cleanedPath = pathQuery,
+                    pathSegments = emptyList(),
+                    isRegexMode = true,
+                    regexError = null
+                )
+            } catch (e: PatternSyntaxException) {
+                ParsedQuery(
+                    methodFilter = method,
+                    rawPattern = pathQuery,
+                    uriRegex = null,
+                    exactUriRegex = null,
+                    cleanedPath = pathQuery,
+                    pathSegments = emptyList(),
+                    isRegexMode = true,
+                    regexError = e.description ?: e.message ?: "Invalid regular expression"
+                )
             }
         }
 
@@ -179,7 +239,7 @@ object RoutePatternMatcher {
         val uriRegex = buildRegex(if (cleaned.isNotEmpty()) cleaned else pathCleaned, exact = false)
         val exactRegex = buildRegex(if (cleaned.isNotEmpty()) cleaned else pathCleaned, exact = true)
 
-        return ParsedQuery(method, pathCleaned, uriRegex, exactRegex, cleaned, segments)
+        return ParsedQuery(method, pathCleaned, uriRegex, exactRegex, cleaned, segments, isRegexMode = false)
     }
 
     /**
@@ -437,6 +497,35 @@ object RoutePatternMatcher {
             return 90
         }
 
+        if (query.isRegexMode) {
+            val regex = query.uriRegex ?: return null
+            val rawUri = item.rawUri
+            val normalizedUri = item.normalizedUri
+
+            if (regex.matches(normalizedUri) || regex.matches(rawUri)) {
+                return 100
+            }
+
+            val normMatch = regex.find(normalizedUri)
+            val rawMatch = if (normMatch == null) regex.find(rawUri) else null
+            val uriMatch = normMatch ?: rawMatch
+            if (uriMatch != null) {
+                return if (uriMatch.range.first == 0) 80 else 60
+            }
+
+            val routeName = item.name
+            if (routeName != null && regex.containsMatchIn(routeName)) {
+                return 50
+            }
+
+            val action = item.action
+            if (action != null && regex.containsMatchIn(action)) {
+                return 40
+            }
+
+            return null
+        }
+
         val rawUri = item.rawUri
         val normalizedUri = item.normalizedUri
         val exactRegex = query.exactUriRegex
@@ -483,23 +572,28 @@ object RoutePatternMatcher {
     /**
      * Convenience function to test matching against a URI directly.
      */
-    fun matchesUri(uri: String, query: String): Boolean {
-        val parsed = parseQuery(query)
+    fun matchesUri(uri: String, query: String, regexMode: Boolean = false): Boolean {
+        val parsed = parseQuery(query, regexMode)
         val regex = parsed.uriRegex
         val normalized = if (uri.startsWith("/")) uri else "/$uri"
         if (regex != null && (regex.containsMatchIn(normalized) || regex.containsMatchIn(uri))) {
             return true
         }
+        if (parsed.isRegexMode) return false
         return matchSegments(normalized, parsed) != null
     }
 
     /**
      * Convenience function to test exact matching against a URI.
      */
-    fun matchesUriExact(uri: String, query: String): Boolean {
-        val parsed = parseQuery(query)
-        val regex = parsed.exactUriRegex
+    fun matchesUriExact(uri: String, query: String, regexMode: Boolean = false): Boolean {
+        val parsed = parseQuery(query, regexMode)
         val normalized = if (uri.startsWith("/")) uri else "/$uri"
+        if (parsed.isRegexMode) {
+            val regex = parsed.uriRegex ?: return false
+            return regex.matches(normalized) || regex.matches(uri)
+        }
+        val regex = parsed.exactUriRegex
         if (regex != null && (regex.matches(normalized) || regex.matches(uri))) {
             return true
         }

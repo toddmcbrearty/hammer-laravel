@@ -162,7 +162,8 @@ class LaravelRouteIndexService(private val project: Project) {
     fun search(
         query: String,
         methodFilter: String? = null,
-        scope: SearchScope = SearchScope.ROUTES_ONLY
+        scope: SearchScope = SearchScope.ROUTES_ONLY,
+        regexMode: Boolean = false
     ): List<RouteItem> {
         if (project.isDisposed) return emptyList()
         val routes = getAllRoutes(scope)
@@ -172,7 +173,7 @@ class LaravelRouteIndexService(private val project: Project) {
             return routes
         }
 
-        val parsed = RoutePatternMatcher.parseQuery(trimmed)
+        val parsed = RoutePatternMatcher.parseQuery(trimmed, regexMode)
         val effectiveMethodFilter = when {
             methodFilter != null && !methodFilter.equals("ALL", ignoreCase = true) -> methodFilter
             parsed.methodFilter != null -> parsed.methodFilter

@@ -19,6 +19,7 @@ Locating route definitions in large Laravel applications can be frustrating when
 | **Open Routes Tool Window** | `Ctrl + Option + R` | `Ctrl + Alt + R` | Global: **Tools** → **Hammer Laravel** |
 | **Jump to Route Source** | `Enter` or `Double-Click` | `Enter` or `Double-Click` | Inside Routes Panel |
 | **Jump to Controller / Method** | `Cmd + B` or `Shift + Enter` | `Ctrl + B` or `Shift + Enter` | Inside Routes Panel |
+| **Toggle Regex Search** | `Option + X` | `Alt + X` | Inside Routes Panel |
 
 ---
 
@@ -40,6 +41,7 @@ When searching for routes, you often know the path structure but not the exact p
 - **Route Name Search**: Type route names directly, e.g. `users.index`, `admin.dashboard`.
 - **Controller / Action Search**: Type controller or method names, e.g. `UserController` or `UserController@edit`.
 - **Wildcard `*`**: Matches any characters across or within segments, e.g. `/api/*/edit`.
+- **Regular Expression Search (`.*` toggle / `Alt+X` / `re:` prefix)**: Toggle the `.*` button (or press `Alt+X`, or prefix your query with `re:`) to match URIs, route names, and controller actions using full regular expressions (e.g. `^/api/v\d{1,2}/users?/(edit|update)$`, `POST re:^/users/\{id\}`). Because regex mode is explicit, quantifiers like `{1,2}` and `?` won't conflict with `{}` variable placeholders.
 
 ### Tool Window Features
 - **Right Sidebar Panel**: Dockable "Laravel Routes" tool window.
